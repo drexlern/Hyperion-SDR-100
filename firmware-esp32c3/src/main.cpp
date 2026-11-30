@@ -18,7 +18,7 @@ constexpr uint8_t PIN_SER_IN = D10;  // GPIO10 (MOSI)    - Physical Pin 11 -> U4
 constexpr float COUPLER_RATIO      = 10.0f;  // 10:1 BN-43-202 Tandem Match
 constexpr float ADC_DIVIDER_RATIO  = 2.0f;   // 32.4k / 32.4k 2:1 divider (R3-R6)
 constexpr float DIODE_DROP_V       = 0.25f;  // 1N5711 Schottky forward drop
-constexpr float ADC_CAL_SCALE      = 1.00f;  // Trim against dummy load + wattmeter
+constexpr float ADC_CAL_SCALE      = 1.00f;  // Trim against KX3 + 50-ohm dummy load
 constexpr float MIN_TUNE_POWER_W   = 3.0f;   // Minimum carrier power to sense SWR
 constexpr float MAX_TUNE_POWER_W   = 25.0f;  // Protect G2RL contacts during switching
 constexpr float TARGET_SWR         = 1.35f;  // Stop auto-tune once SWR <= 1.35:1
@@ -30,18 +30,21 @@ constexpr uint32_t MEM_BIN_KHZ     = 25;     // 25 kHz memory segment resolution
 // 3. ATU State & Non-Volatile Memory Storage
 // ============================================================================
 struct AtuState {
-    uint32_t vfo_khz  = 14074;
-    uint8_t u4_l_mask = 0x00;
-    uint8_t u5_c_mask = 0x00;
-    float fwd_watts   = 0.0f;
-    float ref_watts   = 0.0f;
-    float swr         = 1.0f;
-    bool tuning       = false;
+    uint32_t vfo_khz   = 14074;
+    uint8_t u4_l_mask  = 0x00;
+    uint8_t u5_c_mask  = 0x00;
+    float fwd_watts    = 0.0f;
+    float ref_watts    = 0.0f;
+    float swr          = 1.0f;
+    bool tuning        = false;
+    bool manual_bypass = false;
 };
 
 AtuState atu;
 Preferences prefs;
 uint32_t last_telemetry_ms = 0;
+char serial_buf[64];
+size_t serial_idx = 0;
 
 // ============================================================================
 // 4. Shift Register Driver (U4 -> U5 Daisy-Chained TPIC6B595N)
@@ -73,7 +76,6 @@ void makeMemKey(uint32_t bin_khz, char* buf, size_t len) {
 
 bool loadMemoryForFreq(uint32_t freq_khz, uint8_t& out_u4, uint8_t& out_u5, uint32_t& matched_bin) {
     uint32_t center_bin = getFreqBinKhz(freq_khz);
-    // Search exact 25 kHz bin first, then adjacent bins (+/- 25, +/- 50, +/- 75, +/- 100 kHz)
     const int32_t offsets[] = {0, -25, 25, -50, 50, -75, 75, -100, 100};
 
     for (int32_t off : offsets) {
@@ -86,7 +88,7 @@ bool loadMemoryForFreq(uint32_t freq_khz, uint8_t& out_u4, uint8_t& out_u5, uint
             uint16_t packed = prefs.getUShort(key, 0xFFFF);
             if (packed != 0xFFFF) {
                 out_u4 = (uint8_t)((packed >> 8) & 0xFF);
-                out_u5 = (uint8_t)(packed & 0xFF);
+                out_u5 = (uint8_t)((packed & 0xFF) | 0x80);  // Ensure K17 active bit is set
                 matched_bin = (uint32_t)candidate;
                 return true;
             }
@@ -99,7 +101,7 @@ void saveMemoryForFreq(uint32_t freq_khz, uint8_t u4_mask, uint8_t u5_mask) {
     uint32_t bin = getFreqBinKhz(freq_khz);
     char key[12];
     makeMemKey(bin, key, sizeof(key));
-    uint16_t packed = ((uint16_t)u4_mask << 8) | (uint16_t)u5_mask;
+    uint16_t packed = ((uint16_t)u4_mask << 8) | (uint16_t)(u5_mask | 0x80);
     prefs.putUShort(key, packed);
 }
 
@@ -152,10 +154,11 @@ void runAutoTune() {
         return;
     }
 
+    atu.manual_bypass = false;
     atu.tuning = true;
     float best_swr = 99.0f;
     uint8_t best_u4 = 0x00;
-    uint8_t best_u5 = 0x80; // Bit 7 = 1 engages ATU (K17 active)
+    uint8_t best_u5 = 0x80;  // Bit 7 = 1 engages ATU (K17 active)
     bool warm_hit = false;
 
     // Stage 0: Check prior NVS memory for this frequency (or adjacent bin)
@@ -166,7 +169,6 @@ void runAutoTune() {
         int mem_l = mem_u4 & 0x7F;
         int mem_c = mem_u5 & 0x7F;
 
-        // Test exact stored setting first, then +/- 2 binary steps around it
         const int deltas[] = {0, -1, 1, -2, 2};
         for (int dl : deltas) {
             int l_try = constrain(mem_l + dl, 0, 127);
@@ -256,7 +258,6 @@ void runAutoTune() {
     applyRelays(best_u4, best_u5);
     atu.tuning = false;
 
-    // Save successful match to non-volatile flash for this 25 kHz frequency bin
     if (best_swr <= MAX_SAVE_SWR) {
         saveMemoryForFreq(atu.vfo_khz, best_u4, best_u5);
     }
@@ -266,25 +267,26 @@ void runAutoTune() {
 }
 
 // ============================================================================
-// 8. Serial Command Handler
+// 8. Non-Blocking Serial Command Handler
 // ============================================================================
-void handleSerialCommands() {
-    if (!Serial.available()) return;
+void processCommandLine(char* line) {
+    // Trim leading whitespace
+    while (*line == ' ' || *line == '\t' || *line == '\r') line++;
+    // Convert to uppercase in-place
+    for (char* p = line; *p; ++p) {
+        *p = (char)toupper((unsigned char)*p);
+    }
+    if (*line == '\0') return;
 
-    String cmd = Serial.readStringUntil('\n');
-    cmd.trim();
-    cmd.toUpperCase();
-
-    if (cmd.startsWith("FREQ ")) {
-        float mhz = atof(cmd.c_str() + 5);
+    if (strncmp(line, "FREQ ", 5) == 0) {
+        float mhz = atof(line + 5);
         if (mhz >= 1.5f && mhz <= 35.0f) {
             uint32_t new_khz = (uint32_t)lroundf(mhz * 1000.0f);
             uint32_t old_bin = getFreqBinKhz(atu.vfo_khz);
             uint32_t new_bin = getFreqBinKhz(new_khz);
             atu.vfo_khz = new_khz;
 
-            // Automatically recall saved L/C relays when crossing into a new 25 kHz bin
-            if (new_bin != old_bin) {
+            if (!atu.manual_bypass && new_bin != old_bin) {
                 uint8_t u4 = 0, u5 = 0;
                 uint32_t matched_bin = 0;
                 if (loadMemoryForFreq(new_khz, u4, u5, matched_bin)) {
@@ -294,24 +296,45 @@ void handleSerialCommands() {
                 }
             }
         }
-    } else if (cmd.startsWith("SET ")) {
+    } else if (strncmp(line, "SET ", 4) == 0) {
         unsigned int u4 = 0, u5 = 0;
-        if (sscanf(cmd.c_str() + 4, "%x %x", &u4, &u5) == 2) {
+        if (sscanf(line + 4, "%x %x", &u4, &u5) == 2) {
+            atu.manual_bypass = ((u5 & 0x80) == 0);
             applyRelays((uint8_t)u4, (uint8_t)u5);
-            // Also store manual user tweaks to memory for the current frequency bin
-            saveMemoryForFreq(atu.vfo_khz, atu.u4_l_mask, atu.u5_c_mask);
+            if (!atu.manual_bypass) {
+                saveMemoryForFreq(atu.vfo_khz, atu.u4_l_mask, atu.u5_c_mask);
+            }
             Serial.printf("ACK:SET,%02X,%02X\n", atu.u4_l_mask, atu.u5_c_mask);
         }
-    } else if (cmd == "TUNE") {
+    } else if (strcmp(line, "TUNE") == 0) {
         runAutoTune();
-    } else if (cmd == "BYPASS") {
+    } else if (strcmp(line, "BYPASS") == 0) {
+        atu.manual_bypass = true;
         applyRelays(0x00, 0x00);
         Serial.println("ACK:BYPASS");
-    } else if (cmd == "MEMCLEAR") {
+    } else if (strcmp(line, "MEMCLEAR") == 0) {
         prefs.clear();
         Serial.println("ACK:MEMCLEAR");
-    } else if (cmd == "PING") {
+    } else if (strcmp(line, "PING") == 0) {
         Serial.println("PONG:HYPERION_ATU_V1");
+    }
+}
+
+void pollSerial() {
+    while (Serial.available() > 0) {
+        char c = (char)Serial.read();
+        if (c == '\n') {
+            serial_buf[serial_idx] = '\0';
+            processCommandLine(serial_buf);
+            serial_idx = 0;
+        } else if (c != '\r') {
+            if (serial_idx < sizeof(serial_buf) - 1) {
+                serial_buf[serial_idx++] = c;
+            } else {
+                // Overflow protection: reset line buffer
+                serial_idx = 0;
+            }
+        }
     }
 }
 
@@ -323,14 +346,14 @@ void setup() {
     pinMode(PIN_RCK, OUTPUT);
     digitalWrite(PIN_RCK, LOW);
 
-    prefs.begin("atu-mem", false); // Open NVS namespace in read/write mode
+    prefs.begin("atu-mem", false);
 
     SPI.begin(PIN_SRCK, -1, PIN_SER_IN, PIN_RCK);
     applyRelays(0x00, 0x00);
 }
 
 void loop() {
-    handleSerialCommands();
+    pollSerial();
 
     uint32_t now = millis();
     if (now - last_telemetry_ms >= 50) {
